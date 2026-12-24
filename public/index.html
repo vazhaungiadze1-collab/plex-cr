@@ -273,12 +273,19 @@
   .lb-item .lb-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
   .lb-item-self { border-color: var(--good); }
   .lb-item-self .lb-value { color: var(--good); }
-  .card-sparkline { min-height: 26px; margin: 10px 0 2px; }
-  .card-sparkline svg { width: 100%; height: 26px; display: block; }
-  .card-sparkline-caption { font-size: 10px; color: var(--muted); margin-top: 4px; display: flex; align-items: center; gap: 4px; }
-  .card-sparkline-caption .dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; }
-  .card-sparkline-caption .dot-buy { background: var(--good); }
-  .card-sparkline-caption .dot-sell { background: var(--bad); margin-left: 6px; }
+  .card-sparkline { min-height: 26px; margin: 12px 0 4px; font-size: 11px; color: var(--muted); }
+  .card-sparkline svg { width: 100%; height: auto; display: block; margin-bottom: 4px; }
+  .card-sparkline svg text { font-size: 9.5px; fill: var(--muted); font-variant-numeric: tabular-nums; }
+  .trend-title { font-weight: 600; margin-bottom: 4px; }
+  .trend-grid { stroke: var(--border); stroke-width: 1; stroke-dasharray: 2 3; }
+  .trend-gap { fill: rgba(255,255,255,0.06); }
+  .trend-row { display: flex; align-items: baseline; gap: 6px; line-height: 1.6; font-variant-numeric: tabular-nums; }
+  .trend-row strong { color: var(--text); }
+  .trend-row .dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+  .trend-gap-dot { background: rgba(255,255,255,0.2); }
+  .trend-side { width: 24px; color: var(--text); flex-shrink: 0; }
+  .trend-empty { padding: 14px 10px; border-radius: 8px; background: rgba(255,255,255,0.04); }
+  .error-msg { overflow-wrap: anywhere; }
   .calc-form { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-end; margin-bottom: 18px; }
   .calc-field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
   .summary-line { font-size: 13px; color: var(--muted); margin-bottom: 12px; }
@@ -705,7 +712,7 @@
   // -----------------------------------------------------------------------
   // Rates tab
   // -----------------------------------------------------------------------
-      const STALE_AFTER_HOURS = 3; // updates run once/hour -- a gap this long means a run is overdue (1h cadence plus a buffer for a late or skipped GitHub Actions run)
+  const STALE_AFTER_HOURS = 10; // scheduled hourly, but GitHub really starts the free cron only every 4-8 hours; longer than this means runs have stopped
   const ERROR_DISPLAY_THRESHOLD = 1; // surface Error as soon as a single scheduled run fails, so a real block is never hidden behind a "Live"/"Stale" badge
 
   let latestRates = {}; // key -> data, kept for the Analytics leaderboard and the Calculator
@@ -756,7 +763,7 @@
       </div>
       <div class="card-sparkline" id="spark-${id}"></div>
       ${errorLine}
-      <div class="updated">Last changed: <strong>${fmtDateTime(data.updatedAt)}</strong></div>`;
+      <div class="updated">Last updated: <strong>${fmtDateTime(data.updatedAt)}</strong></div>`;
   }
 
   // Each competitor's own website (from Firestore, already used for the
@@ -830,62 +837,138 @@
       </a>`).join("")}</div>`;
   }
 
-  // Small inline 30-day trend line for each card (blue = buy, green =
-  // sell), built from the same daily history docs used elsewhere. Fetched
-  // once per page load — rates only change a few times a day, so there's
-  // no need to re-query on every live snapshot tick.
+  // 30-day rate-change chart for each card (green = buy, red = sell). Steps
+  // come from the `changes` log, so every real change shows even if two fall
+  // on one day; days with no `history` doc are shaded as "no data" rather
+  // than drawn as if the rate had stayed flat. Fetched once per page load and
+  // cached, then redrawn whenever a live snapshot rebuilds the cards.
+  const TREND_DAYS = 30;
+  const DAY_MS = 86400000;
+  const trendCache = {}; // key -> {changes, days, history}
   let sparklinesLoaded = false;
 
-  function buildSparklineSvg(points) {
-    if (points.length < 2) return "";
-    const w = 100, h = 26, pad = 2;
-    const all = points.flatMap((p) => [p.buy, p.sell]).filter((v) => typeof v === "number");
-    if (!all.length) return "";
-    const min = Math.min(...all), max = Math.max(...all);
-    const range = (max - min) || 0.0001;
-    const scaleX = (i) => pad + (i / (points.length - 1)) * (w - pad * 2);
-    const scaleY = (v) => h - pad - ((v - min) / range) * (h - pad * 2);
-    const pathFor = (key) => points
-        .map((p, i) => (typeof p[key] === "number" ? `${scaleX(i).toFixed(1)},${scaleY(p[key]).toFixed(1)}` : null))
-        .filter(Boolean)
-        .join(" ");
-    const buyPath = pathFor("buy");
-    const sellPath = pathFor("sell");
-    return `
-      <svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
-        <title>30-day trend — green: buy, red: sell</title>
-        ${buyPath ? `<polyline points="${buyPath}" style="fill:none;stroke:var(--good);stroke-width:1.5"/>` : ""}
-        ${sellPath ? `<polyline points="${sellPath}" style="fill:none;stroke:var(--bad);stroke-width:1.5"/>` : ""}
-      </svg>`;
+  const trendDate = (t) => new Date(t).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+  const trendRate = (v) => v.toFixed(4).replace(/0$/, "");
+
+  // Stellex publishes fee tiers; use its last percentage tier as the rate.
+  function tierRate(tiers) {
+    const pct = (tiers || []).map((t) => /([\d.]+)\s*%/.exec(t.value?.en || t.value?.ka || "")).filter(Boolean).pop();
+    return pct ? 1 + Number(pct[1]) / 100 : undefined;
   }
 
-  async function renderSparklines() {
-    const days = 30;
-    const cutoff = new Date(Date.now() - days * 86400000);
-    for (const [key, data] of Object.entries(latestRates)) {
-      if (data.type === "fee_only" || data.type === "link_only") continue;
-      const el = document.getElementById(`spark-${key}`);
-      if (!el) continue;
-      try {
-        const histSnap = await getDocs(query(
-            collection(db, "rates", key, "history"),
-            where("capturedAt", ">=", cutoff),
-            orderBy("capturedAt"),
-        ));
-        const points = [];
-        histSnap.forEach((d) => {
-          const h = d.data();
-          points.push({ buy: h.usdToUsdtRate, sell: h.usdtToUsdRate });
-        });
-        points.push({ buy: data.usdToUsdtRate, sell: data.usdtToUsdRate });
-        const svg = buildSparklineSvg(points);
-        el.innerHTML = svg
-          ? `${svg}<div class="card-sparkline-caption"><span class="dot dot-buy"></span>Buy<span class="dot dot-sell"></span>Sell<span style="margin-left:4px;">30-day trend</span></div>`
-          : "";
-      } catch (e) {
-        el.innerHTML = "";
-      }
+  // -> [{t, from, to}] for one side, oldest first.
+  function trendChanges(data, cached, side) {
+    if (data.type !== "fee_only") {
+      const field = side === "buy" ? "usdToUsdtRate" : "usdtToUsdRate";
+      return cached.changes
+          .filter((c) => c.field === field && Math.abs(c.newValue - c.previousValue) > 1e-6)
+          .map((c) => ({ t: c.t, from: c.previousValue, to: c.newValue }));
     }
+    const out = [];
+    let prev;
+    for (const h of cached.history) {
+      const v = tierRate(h.feeTiers?.[side]);
+      if (v === undefined) continue;
+      if (prev !== undefined && Math.abs(v - prev) > 1e-6) out.push({ t: h.t, from: prev, to: v });
+      prev = v;
+    }
+    return out;
+  }
+
+  function buildTrendHtml(data, cached, width) {
+    const now = Date.now(), start = now - TREND_DAYS * DAY_MS;
+    const current = data.type === "fee_only"
+      ? { buy: tierRate(data.feeTiers?.buy), sell: tierRate(data.feeTiers?.sell) }
+      : { buy: data.usdToUsdtRate, sell: data.usdtToUsdRate };
+    const sides = [["buy", "Buy", "var(--good)"], ["sell", "Sell", "var(--bad)"]]
+        .filter(([k]) => typeof current[k] === "number")
+        .map(([k, label, color]) => ({ label, color, now: current[k], changes: trendChanges(data, cached, k) }));
+    if (!sides.length) return "";
+
+    const missing = [];
+    for (let i = TREND_DAYS - 1; i >= 0; i--) {
+      const t = now - i * DAY_MS;
+      if (!cached.days.has(new Date(t).toISOString().slice(0, 10))) missing.push(t);
+    }
+    // The current UTC day may simply not have had its first run yet.
+    if (missing[missing.length - 1] === now) missing.pop();
+    if (missing.length >= TREND_DAYS - 1) {
+      return `<div class="trend-title">Last 30 days</div><div class="trend-empty">No data for this period — updates were failing.</div>`;
+    }
+
+    const W = Math.max(220, Math.round(width || 280)), H = 96, L = 40, R = 8, T = 8, B = 18;
+    const vals = sides.flatMap((s) => [s.now, ...s.changes.flatMap((c) => [c.from, c.to])]);
+    let lo = Math.min(...vals), hi = Math.max(...vals);
+    const padV = Math.max((hi - lo) * 0.12, 0.0005);
+    lo -= padV; hi += padV;
+    const x = (t) => L + ((t - start) / (now - start)) * (W - L - R);
+    const y = (v) => T + ((hi - v) / (hi - lo)) * (H - T - B);
+    const dayW = (W - L - R) / TREND_DAYS;
+
+    const gaps = missing.map((t) => {
+      const x0 = Math.max(L, x(t) - dayW);
+      return `<rect x="${x0.toFixed(1)}" y="${T}" width="${(dayW + 0.4).toFixed(1)}" height="${H - T - B}" class="trend-gap"/>`;
+    }).join("");
+    const ticks = [Math.max(...vals), Math.min(...vals)].filter((v, i, a) => a.indexOf(v) === i)
+        .map((v) => `<line x1="${L}" x2="${W - R}" y1="${y(v).toFixed(1)}" y2="${y(v).toFixed(1)}" class="trend-grid"/><text x="${L - 5}" y="${(y(v) + 3).toFixed(1)}" text-anchor="end">${trendRate(v)}</text>`).join("");
+    const lines = sides.map((s) => {
+      let v = s.changes.length ? s.changes[0].from : s.now;
+      let d = `M${L},${y(v).toFixed(1)}`;
+      for (const c of s.changes) d += `H${x(c.t).toFixed(1)}V${y(c.to).toFixed(1)}`;
+      d += `H${W - R}`;
+      const dots = s.changes.map((c) => `<circle cx="${x(c.t).toFixed(1)}" cy="${y(c.to).toFixed(1)}" r="3" fill="${s.color}"><title>${s.label} · ${trendDate(c.t)}: ${trendRate(c.from)} → ${trendRate(c.to)}</title></circle>`).join("");
+      return `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="1.75"/>${dots}`;
+    }).join("");
+
+    const rows = sides.map((s) => {
+      let text = `<span class="trend-same">No change</span>`;
+      if (s.changes.length) {
+        const from = s.changes[0].from, pct = (s.now / from - 1) * 100;
+        const arrow = pct > 0.0005 ? "▲" : pct < -0.0005 ? "▼" : "=";
+        text = `${trendRate(from)} → ${trendRate(s.now)} <strong>${arrow} ${Math.abs(pct).toFixed(2)}%</strong> · ${s.changes.length} change${s.changes.length > 1 ? "s" : ""} (${trendDate(s.changes[s.changes.length - 1].t)})`;
+      }
+      return `<div class="trend-row"><span class="dot" style="background:${s.color}"></span><span class="trend-side">${s.label}</span><span>${text}</span></div>`;
+    }).join("");
+    const gapNote = missing.length ? `<div class="trend-row"><span class="dot trend-gap-dot"></span><span>No data on ${missing.length} day${missing.length > 1 ? "s" : ""}</span></div>` : "";
+
+    return `
+      <div class="trend-title">Last 30 days</div>
+      <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Rate changes over the last 30 days">
+        ${gaps}${ticks}${lines}
+        <text x="${L}" y="${H - 4}">${trendDate(start)}</text>
+        <text x="${W - R}" y="${H - 4}" text-anchor="end">Today</text>
+      </svg>
+      ${rows}${gapNote}`;
+  }
+
+  function drawTrends() {
+    for (const [key, cached] of Object.entries(trendCache)) {
+      const el = document.getElementById(`spark-${key}`);
+      if (el && latestRates[key]) el.innerHTML = buildTrendHtml(latestRates[key], cached, el.clientWidth);
+    }
+  }
+  window.addEventListener("resize", drawTrends);
+
+  async function renderSparklines() {
+    const cutoff = new Date(Date.now() - TREND_DAYS * DAY_MS);
+    await Promise.all(Object.entries(latestRates).map(async ([key, data]) => {
+      if (data.type === "link_only") return;
+      try {
+        const [histSnap, changeSnap] = await Promise.all([
+          getDocs(query(collection(db, "rates", key, "history"), where("capturedAt", ">=", cutoff), orderBy("capturedAt"))),
+          getDocs(query(collection(db, "rates", key, "changes"), where("changedAt", ">=", cutoff), orderBy("changedAt"))),
+        ]);
+        const history = histSnap.docs.map((d) => ({ ...d.data(), t: d.data().capturedAt.toMillis() }));
+        trendCache[key] = {
+          history,
+          days: new Set(histSnap.docs.map((d) => d.id)),
+          changes: changeSnap.docs.map((d) => ({ ...d.data(), t: d.data().changedAt.toMillis() })),
+        };
+      } catch (e) {
+        console.warn(`30-day trend for ${key} failed:`, e);
+      }
+    }));
+    drawTrends();
   }
 
   function renderCard(id, data) {
@@ -939,10 +1022,10 @@
           ${badge}
         </div>
         ${body}
-        ${data.type !== "fee_only" && data.type !== "link_only" ? `<div class="card-sparkline" id="spark-${id}"></div>` : ""}
+        ${data.type !== "link_only" ? `<div class="card-sparkline" id="spark-${id}"></div>` : ""}
         ${renderLinkRow(id, data)}
         ${errorLine}
-        ${data.type !== "link_only" ? `<div class="updated">Last changed: <strong>${fmtDateTime(data.updatedAt)}</strong></div>` : ""}
+        ${data.type !== "link_only" ? `<div class="updated">Last updated: <strong>${fmtDateTime(data.updatedAt)}</strong></div>` : ""}
       </div>`;
   }
 
@@ -987,6 +1070,8 @@
       if (!sparklinesLoaded) {
         sparklinesLoaded = true;
         renderSparklines();
+      } else {
+        drawTrends();
       }
     }, (err) => {
       loadingEl.hidden = true;
@@ -1614,13 +1699,13 @@
 
   // -----------------------------------------------------------------------
   // "Next update in" countdown — time remaining until the next hourly
-  // scheduled run (GitHub Actions cron runs at minute 0 of every UTC
+  // scheduled run (GitHub Actions cron runs at minute 17 of every UTC
   // hour), rendered the same way as the clock above. Georgia does not
   // observe DST, so this works the same regardless of local time zone.
   // -----------------------------------------------------------------------
   function getNextUpdateTime(now) {
     const next = new Date(Date.UTC(
-        now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), now.getUTCHours(), 0, 0, 0));
+        now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), now.getUTCHours(), 17, 0, 0));
     if (next <= now) next.setUTCHours(next.getUTCHours() + 1);
     return next;
   }

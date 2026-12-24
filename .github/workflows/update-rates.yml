@@ -1,11 +1,12 @@
 name: Update competitor rates
 
-# Runs once an hour, at minute 0.
+# Runs once an hour, at minute 17 -- GitHub delays or drops most scheduled
+# runs at minute 0, when load is highest.
 # Can also be run manually from the "Actions" tab in GitHub (workflow_dispatch)
 # — do this once right after setup to populate Firestore immediately.
 on:
   schedule:
-        - cron: "0 * * * *"
+        - cron: "17 * * * *"
   workflow_dispatch: {}
 
 jobs:

@@ -39,13 +39,15 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** One HTTP attempt: JSON GET with a timeout and a browser-like UA/Referer. */
-async function fetchJsonOnce(url, referer) {
+/** One HTTP attempt: JSON GET (or POST when `body` is given) with a timeout and a browser-like UA/Referer. */
+async function fetchJsonOnce(url, referer, body) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   try {
     const res = await fetch(url, {
+      ...(body ? {method: "POST", body: JSON.stringify(body)} : {}),
       headers: {
+        ...(body ? {"Content-Type": "application/json"} : {}),
         "User-Agent": UA,
         "Accept": "application/json, text/plain, */*",
         ...(referer ? {"Referer": referer} : {}),
@@ -55,7 +57,13 @@ async function fetchJsonOnce(url, referer) {
     if (!res.ok) {
       throw new Error(`HTTP ${res.status} for ${url}`);
     }
-    return await res.json();
+    const text = await res.text();
+    try {
+      return JSON.parse(text);
+    } catch (e) {
+      // A site redesign typically answers old API paths with its HTML page.
+      throw new Error(`not JSON (site changed or blocked us?) for ${url}`);
+    }
   } finally {
     clearTimeout(timer);
   }
@@ -76,11 +84,11 @@ async function fetchJsonOnce(url, referer) {
  * into the same retry loop means a transient block gets the same
  * retry+backoff chance to clear as an ordinary network hiccup.
  */
-async function fetchJson(url, referer, validate) {
+async function fetchJson(url, referer, validate, body) {
   let lastErr;
   for (let attempt = 0; attempt < RETRY_ATTEMPTS; attempt++) {
     try {
-      const json = await fetchJsonOnce(url, referer);
+      const json = await fetchJsonOnce(url, referer, body);
       if (validate) {
         const validationError = validate(json);
         if (validationError) throw new Error(validationError);
@@ -210,25 +218,23 @@ const COMPANIES = {
     website: "https://gauscrypto.com",
     async fetchRates() {
       const base = "https://gauscrypto.com";
-      // operations/{giveCurrencyId}/{receiveCurrencyId}; 1 = USDT TRC20, 2 = US Dollar.
-      const validateCourse = (j) =>
-        (j && j.attributes && j.attributes.course && j.attributes.course.rate)
-          ? null
-          : "unexpected response shape from gauscrypto rates API";
-      const sellJson = await fetchJson(
-          `${base}/apis/client-api/v1/rates/operations/1/2`, base + "/", validateCourse); // give USDT, receive USD
-      const buyJson = await fetchJson(
-          `${base}/apis/client-api/v1/rates/operations/2/1`, base + "/", validateCourse); // give USD, receive USDT
-      const sellRaw = Number(sellJson.attributes.course.rate);
-      const buyRaw = Number(buyJson.attributes.course.rate);
-      if (!sellRaw || !buyRaw) {
-        throw new Error("unexpected response shape from gauscrypto rates API");
-      }
-      // Gaus Crypto's `rate` is "received per 1 given" (inverse of the other
-      // sites' convention), so invert it to match "X from = 1 to".
+      // The site was rebuilt in late 2026; its calculator now POSTs to
+      // /api/v1/exchange/calculate. 5000 is above the minimum-fee range, so
+      // the quote reflects the percentage rate, not the flat minimum.
+      const quote = async (from, to) => {
+        const json = await fetchJson(
+            `${base}/api/v1/exchange/calculate`, base + "/",
+            (j) => (j && j.data && Number(j.data.rate) > 0) ?
+              null : "unexpected response shape from gauscrypto quote API",
+            {from, to, side: "give", amount: "5000"});
+        // `rate` is "received per 1 given"; invert to match "X from = 1 to".
+        return Number((1 / Number(json.data.rate)).toFixed(6));
+      };
+      const usdt = {type: "coin", code: "USDT"};
+      const usd = {type: "fiat", code: "USD"};
       return {
-        usdtToUsdRate: 1 / sellRaw,
-        usdToUsdtRate: 1 / buyRaw,
+        usdtToUsdRate: await quote(usdt, usd),
+        usdToUsdtRate: await quote(usd, usdt),
       };
     },
   },
@@ -246,21 +252,35 @@ const COMPANIES = {
       return {feeTiers: json};
     },
   },
-  // PLEX's own live rate (not a competitor) — runs on the same white-label
-  // "exchanger" platform as Werty/GeCrypto/Alltrust/Bitcasa, so it's fetched
-  // the same way. `isSelf: true` lets the dashboard highlight this card and
-  // exclude it from "cheapest competitor" / calculator-vs-competitors math.
+  // PLEX's own live rate (not a competitor). platformaex.com moved off the
+  // white-label "exchanger" platform in Nov 2026; its site now reads public
+  // rates from app-new.platformaex.com. `isSelf: true` lets the dashboard
+  // highlight this card and exclude it from competitor math.
   plex: {
     label: "PLEX",
-    website: "https://www.platformaex.com",
+    website: "https://platformaex.com",
     isSelf: true,
     async fetchRates() {
-      const base = "https://www.platformaex.com";
-      const usdtToUsdRate = await fetchExchangerPlatformRate(
-          base, "69de86a1d7e71417c034d447"); // USDT TRC20 -> Cash USD (Tbilisi, Chavchavadze 37G)
-      const usdToUsdtRate = await fetchExchangerPlatformRate(
-          base, "69de8426c8f05e2a624aa064"); // Cash USD (Tbilisi, Chavchavadze 37G) -> USDT TRC20
-      return {usdToUsdtRate, usdtToUsdRate};
+      const json = await fetchJson(
+          "https://app-new.platformaex.com/api/users-admin/exchange-rates/get-all",
+          "https://platformaex.com/",
+          (j) => (j && typeof j === "object" && Object.keys(j).length) ?
+            null : "unexpected response shape from PLEX rates API");
+      const USD = "000000000000000000000000";
+      const USDT = "000000000000000000000004";
+      const TBILISI = "000000000000000000000000"; // Chavchavadze 37G
+      // `commission` 100400 means the client gives 1.004 per 1 received.
+      const pick = (list, code, match) => {
+        const r = (list || []).find((x) =>
+          x.currency && x.currency.code === code && match(x.currency));
+        if (!r || !r.commission) throw new Error(`PLEX rates API: no ${code} entry`);
+        return Number(r.commission) / 100000;
+      };
+      return {
+        usdToUsdtRate: pick(json[`${USD}_${TBILISI}`], "USDT", () => true),
+        usdtToUsdRate: pick(json[USDT], "USD",
+            (c) => c.subtype && c.subtype._id === TBILISI),
+      };
     },
   },
 };
@@ -317,6 +337,17 @@ async function logChanges(ref, cfg, previousData, newData) {
   }
 }
 
+/** Never overwrite a good stored rate with a missing or nonsensical one. */
+function assertPlausible(cfg, data) {
+  if (cfg.type) return; // fee tables etc. have no numeric rate
+  for (const field of RATE_FIELDS) {
+    const v = data[field];
+    if (!Number.isFinite(v) || v < 0.9 || v > 1.1) {
+      throw new Error(`implausible ${field}: ${v}`);
+    }
+  }
+}
+
 async function updateCompany(key, cfg) {
   const ref = db.collection("rates").doc(key);
   const today = new Date().toISOString().slice(0, 10); // YYYY-MM-DD (UTC)
@@ -324,6 +355,7 @@ async function updateCompany(key, cfg) {
     const prevSnap = await ref.get();
     const previousData = prevSnap.exists ? prevSnap.data() : null;
     const data = await cfg.fetchRates();
+    assertPlausible(cfg, data);
     await ref.set({
       label: cfg.label,
       website: cfg.website,
