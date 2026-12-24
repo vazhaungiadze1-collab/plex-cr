@@ -907,7 +907,11 @@
     // The current UTC day may simply not have had its first run yet.
     if (missing[missing.length - 1] === now) missing.pop();
     if (missing.length >= TREND_DAYS - 1) {
-      return `<div class="trend-title">Last 30 days</div><div class="trend-empty">No data for this period — updates were failing.</div>`;
+      const first = [...cached.days].sort()[0];
+      const msg = first
+        ? `Daily data starts ${trendDate(Date.parse(first + "T12:00:00Z"))} — the chart fills in from here.`
+        : "No data for the last 30 days.";
+      return `<div class="trend-title">Last 30 days</div><div class="trend-empty">${msg}</div>`;
     }
 
     const W = Math.max(220, Math.round(width || 280)), H = 96, L = 40, R = 8, T = 8, B = 18;
