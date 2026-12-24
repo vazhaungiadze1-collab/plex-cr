@@ -138,7 +138,7 @@ async function fetchJsonViaProxy(url, validate) {
 }
 
 /**
- * Werty / GeCrypto / Alltrust / Bitcasa all run on the same white-label
+ * Werty / GeCrypto / Bitcasa all run on the same white-label
  * "exchanger" platform, exposing:
  *   GET {base}/service/api/v1/public/exchanger/route/get/one/?id={routeId}
  * which returns { data: { route: { rate: { rateFullNumber, ... }, from, to } } }
@@ -165,6 +165,57 @@ async function fetchExchangerPlatformRate(base, routeId) {
   }
   const rate = json.data.route.rate;
   return Number(rate.rateFullNumber !== undefined ? rate.rateFullNumber : rate.in);
+}
+
+/**
+ * Alltrust blocks (and disallows in robots.txt) automated access to its own
+ * rate API, but posts its office commissions on its public Telegram channel:
+ *   "TBILISI 1.2% — crypto to dollar exchanges USDT >> USD CASH
+ *            0.7% — dollar to crypto exchanges USD CASH >> USDT"
+ * Reads the newest TBILISI post. Throws when there is none, or when it is too
+ * old to call current, so the card never passes off an old rate as live.
+ */
+const TELEGRAM_POST_MAX_AGE_DAYS = 4;
+
+function parseTelegramRatePost(html, now = Date.now()) {
+  const posts = html.split(/(?=<div class="tgme_widget_message_wrap)/).reverse();
+  for (const post of posts) {
+    const body = post.match(/tgme_widget_message_text[^>]*>([\s\S]*?)<\/div>/);
+    const time = post.match(/<time[^>]*datetime="([^"]+)"/);
+    if (!body || !time) continue;
+    const text = body[1].replace(/<[^>]+>/g, " ")
+        .replace(/&gt;/g, ">").replace(/&nbsp;|&#160;/g, " ").replace(/\s+/g, " ");
+    if (!/^\W*TBILISI\b/i.test(text)) continue;
+    const pct = "(\\d+(?:[.,]\\d+)?)\\s*%[^%]*?";
+    const sell = text.match(new RegExp(pct + "USDT\\s*>+\\s*USD CASH", "i"));
+    const buy = text.match(new RegExp(pct + "USD CASH\\s*>+\\s*USDT", "i"));
+    if (!sell || !buy) continue;
+    const ageDays = (now - Date.parse(time[1])) / 86400000;
+    if (!(ageDays <= TELEGRAM_POST_MAX_AGE_DAYS)) {
+      throw new Error(`latest Telegram rate post is ${Math.floor(ageDays)} days old`);
+    }
+    const toRate = (m) => Number((1 + Number(m[1].replace(",", ".")) / 100).toFixed(6));
+    return {usdToUsdtRate: toRate(buy), usdtToUsdRate: toRate(sell)};
+  }
+  throw new Error("no Tbilisi rate post found on the Telegram channel");
+}
+
+async function fetchTelegramRates(channel) {
+  let lastErr;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt) await sleep(RETRY_DELAYS_MS[attempt]);
+    try {
+      const res = await fetch(`https://t.me/s/${channel}`, {
+        headers: {"User-Agent": UA},
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status} for t.me/s/${channel}`);
+      return parseTelegramRatePost(await res.text());
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr;
 }
 
 /**
@@ -200,6 +251,11 @@ const COMPANIES = {
           base, "69d4065dc79a06b18465cf1b"); // Cash USD Tbilisi -> USDT
       return {usdToUsdtRate, usdtToUsdRate};
     },
+  },
+  alltrust: {
+    label: "Alltrust",
+    website: "https://alltrust.me",
+    fetchRates: () => fetchTelegramRates("alltrustme_info"),
   },
   bitcasa: {
     label: "Bitcasa",
@@ -505,4 +561,4 @@ async function buildWeeklyReport() {
   return {id, ...report};
 }
 
-module.exports = {COMPANIES, updateAll, updateCompany, buildWeeklyReport, weekId};
+module.exports = {COMPANIES, parseTelegramRatePost, updateAll, updateCompany, buildWeeklyReport, weekId};

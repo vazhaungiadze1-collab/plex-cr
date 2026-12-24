@@ -346,6 +346,20 @@
   [data-tooltip]:hover::after, [data-tooltip]:hover::before { opacity: 1; visibility: visible; }
   [data-tooltip] a, [data-tooltip] button, [data-tooltip] .icon-link, [data-tooltip] select { cursor: pointer; }
   h2[data-tooltip], h3[data-tooltip] { display: inline-block; }
+  /* Two stacked hover boxes, for cards whose rates can't be tracked right now */
+  .card.has-pops { position: relative; cursor: help; }
+  .pop-stack {
+    position: absolute; bottom: calc(100% + 10px); left: 50%; transform: translateX(-50%);
+    display: flex; flex-direction: column; gap: 8px; width: 280px; max-width: 86vw;
+    opacity: 0; visibility: hidden; transition: opacity 0.15s ease; z-index: 60; pointer-events: none;
+  }
+  .has-pops:hover .pop-stack { opacity: 1; visibility: visible; }
+  .pop-box {
+    background: #0d0f12; color: var(--text); border: 1px solid var(--border); border-radius: 8px;
+    padding: 9px 13px; font-size: 12px; line-height: 1.45; box-shadow: 0 10px 28px rgba(0,0,0,0.45);
+  }
+  .pop-box.why { border-color: var(--warn); }
+  .pop-box.why strong { display: block; color: var(--warn); margin-bottom: 3px; }
 </style>
 </head>
 <body>
@@ -971,13 +985,41 @@
     drawTrends();
   }
 
+  // Rates a person looked up on the company's own site while its automatic
+  // tracking is down. Shown with its date; update or remove when it changes.
+  const HAND_CHECKED = {
+    bitcasa: { date: "Dec 24, 2026", at: Date.UTC(2026, 11, 24), buy: "1.005", sell: "1.0142" },
+  };
+
+  // Plain-language reason shown in the second hover box (and instead of the
+  // raw error) when a company's rates can't be fetched.
+  function whyNotTracked(id, name, data) {
+    const err = String(data.lastError || "");
+    const checked = HAND_CHECKED[id];
+    const updatedMs = data.updatedAt?.toMillis ? data.updatedAt.toMillis() : 0;
+    const since = `The rate on this card is from ${fmtDateTime(data.updatedAt)} and may be out of date.` +
+      (checked && checked.at > updatedMs ? ` Checked by hand on ${checked.date}: buy ${checked.buy}, sell ${checked.sell}.` : "");
+    if (/HTTP (401|403|429)/.test(err)) {
+      return `${name}'s website blocks automated requests from our update server, so its rate can't be tracked daily. ${since}`;
+    }
+    if (/Telegram/.test(err)) {
+      return `${name}'s rate is read from its public Telegram channel, and there is no recent rate post there. ${since}`;
+    }
+    if (/HTTP 404|not JSON|unexpected response/.test(err)) {
+      return `${name}'s website has changed or sent an unexpected answer, so the last update couldn't read its rate. ${since}`;
+    }
+    return `The last update couldn't get ${name}'s rate from its website. ${since}`;
+  }
+
   function renderCard(id, data) {
     const isStale = data.type !== "fee_only" && data.type !== "link_only" && hoursSince(data.updatedAt) > STALE_AFTER_HOURS;
     const showError = data.type !== "link_only" && data.lastError && (data.consecutiveFailures || 0) >= ERROR_DISPLAY_THRESHOLD;
     const badge = data.type === "link_only"
       ? ""
       : showError
-        ? `<span class="badge err">Error</span>`
+        ? (/HTTP (401|403|429)/.test(data.lastError)
+          ? `<span class="badge stale">Not tracked</span>`
+          : `<span class="badge err">Error</span>`)
         : isStale
           ? `<span class="badge stale">Stale</span>`
           : `<span class="badge live">Live</span>`;
@@ -1003,20 +1045,23 @@
         </div>`;
     }
 
-    const errorLine = showError
-      ? `<div class="error-msg">Last error (${data.consecutiveFailures}x in a row): ${data.lastError}</div>`
-      : "";
-
     const cardTooltip = data.type === "fee_only"
       ? `${data.label || id} doesn't publish one flat rate — instead a tiered commission schedule based on transaction size, shown below for both buying and selling.`
       : data.type === "link_only"
         ? `${data.label || id}'s rates aren't tracked automatically — click anywhere on this card to visit their website for current rates.`
-        : `${data.label || id}'s live USD ⇄ USDT rates, checked automatically once a day. Buy = USD needed for 1 USDT, Sell = USDT needed for 1 USD — lower is better for the client on both.`;
+        : `${data.label || id}'s live USD ⇄ USDT rates, ${id === "alltrust" ? "read from its public Telegram channel" : "checked automatically several times a day"}. Buy = USD needed for 1 USDT, Sell = USDT needed for 1 USD — lower is better for the client on both.`;
+    const pops = showError
+      ? `<div class="pop-stack">
+          <div class="pop-box">${cardTooltip.replace("live USD", "USD").replace(/, (checked|read) [^.]*\./, ".")}</div>
+          <div class="pop-box why"><strong>Why it isn't tracked right now</strong>${whyNotTracked(id, data.label || id, data)}</div>
+        </div>`
+      : "";
     const linkOnlyClick = data.type === "link_only" && data.website
       ? ` onclick="if (!event.target.closest('a')) window.open('${data.website}', '_blank', 'noopener')"`
       : "";
     return `
-      <div class="card${data.isSelf ? " card-self" : ""}${data.type === "link_only" ? " card-link-only" : ""}" data-tooltip="${cardTooltip.replace(/"/g, "&quot;")}"${linkOnlyClick}>
+      <div class="card${data.isSelf ? " card-self" : ""}${data.type === "link_only" ? " card-link-only" : ""}${pops ? " has-pops" : ""}"${pops ? "" : ` data-tooltip="${cardTooltip.replace(/"/g, "&quot;")}"`}${linkOnlyClick}>
+        ${pops}
         <div class="card-head">
           <a href="${data.website || "#"}" target="_blank" rel="noopener">${data.label || id}</a>
           ${badge}
@@ -1024,7 +1069,6 @@
         ${body}
         ${data.type !== "link_only" ? `<div class="card-sparkline" id="spark-${id}"></div>` : ""}
         ${renderLinkRow(id, data)}
-        ${errorLine}
         ${data.type !== "link_only" ? `<div class="updated">Last updated: <strong>${fmtDateTime(data.updatedAt)}</strong></div>` : ""}
       </div>`;
   }
