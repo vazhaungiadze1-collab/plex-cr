@@ -347,7 +347,7 @@
   [data-tooltip] a, [data-tooltip] button, [data-tooltip] .icon-link, [data-tooltip] select { cursor: pointer; }
   h2[data-tooltip], h3[data-tooltip] { display: inline-block; }
   /* Two stacked hover boxes, for cards whose rates can't be tracked right now */
-  .card.has-pops { position: relative; cursor: help; }
+  .has-pops { position: relative; cursor: help; }
   .pop-stack {
     position: absolute; bottom: calc(100% + 10px); left: 50%; transform: translateX(-50%);
     display: flex; flex-direction: column; gap: 8px; width: 280px; max-width: 86vw;
@@ -422,7 +422,7 @@
           <div class="fee-bars" id="fee-chart-sell"></div>
         </div>
       </div>
-      <div class="plex-hero" id="plex-hero" hidden data-tooltip="PLEX's own official rates, entered by the team in the PLEX Calculator tab. Compared live against every competitor throughout this dashboard."></div>
+      <div class="plex-hero" id="plex-hero" hidden data-tooltip="PLEX's own USD ⇄ USDT rates, read automatically from its website. Compared against every competitor throughout this dashboard."></div>
       <div class="cards" id="cards"></div>
     </section>
 
@@ -749,18 +749,17 @@
   // A wide, full-width version of the card used only for PLEX's own rates,
   // shown above the six competitor cards so it reads as the headline row
   // directly under the fee charts.
+  const PLEX_HERO_TOOLTIP = "PLEX's own USD ⇄ USDT rates, read automatically from its website. Compared against every competitor throughout this dashboard.";
   function renderPlexHero(id, data) {
     const isStale = hoursSince(data.updatedAt) > STALE_AFTER_HOURS;
     const showError = data.lastError && (data.consecutiveFailures || 0) >= ERROR_DISPLAY_THRESHOLD;
-    const badge = showError
-      ? `<span class="badge err">Error</span>`
-      : isStale
-        ? `<span class="badge stale">Stale</span>`
-        : `<span class="badge live">Live</span>`;
-    const errorLine = showError
-      ? `<div class="error-msg">Last error (${data.consecutiveFailures}x in a row): ${data.lastError}</div>`
-      : "";
+    const badge = trackingBadge(data, showError, isStale);
+    const pops = showError || isStale ? renderPops(id, data, PLEX_HERO_TOOLTIP) : "";
+    plexHeroEl.classList.toggle("has-pops", !!pops);
+    if (pops) plexHeroEl.removeAttribute("data-tooltip");
+    else plexHeroEl.setAttribute("data-tooltip", PLEX_HERO_TOOLTIP);
     return `
+      ${pops}
       <div class="plex-hero-head">
         <a href="${data.website || "#"}" target="_blank" rel="noopener">${data.label || id}</a>
         ${badge}
@@ -776,7 +775,6 @@
         </div>
       </div>
       <div class="card-sparkline" id="spark-${id}"></div>
-      ${errorLine}
       <div class="updated">Last updated: <strong>${fmtDateTime(data.updatedAt)}</strong></div>`;
   }
 
@@ -1012,21 +1010,39 @@
     if (/HTTP 404|not JSON|unexpected response/.test(err)) {
       return `${name}'s website has changed or sent an unexpected answer, so the last update couldn't read its rate. ${since}`;
     }
+    if (/implausible/.test(err)) {
+      return `${name}'s website returned a number that can't be a real rate, so it was rejected. ${since}`;
+    }
+    if (/abort|timeout|timed out|fetch failed|HTTP 5\d\d/i.test(err)) {
+      return `${name}'s website was down or didn't answer during the last update. ${since}`;
+    }
+    if (!err) {
+      return `Our scheduled update hasn't run for more than ${STALE_AFTER_HOURS} hours, so no new rate was collected. ${since}`;
+    }
     return `The last update couldn't get ${name}'s rate from its website. ${since}`;
   }
 
+  // Both hover boxes: what the card shows, then why it isn't tracked now.
+  function renderPops(id, data, about) {
+    return `<div class="pop-stack">
+          <div class="pop-box">${about}</div>
+          <div class="pop-box why"><strong>Why it isn't tracked right now</strong>${whyNotTracked(id, data.label || id, data)}</div>
+        </div>`;
+  }
+
+  function trackingBadge(data, showError, isStale) {
+    if (showError) {
+      return /HTTP (401|403|429)/.test(data.lastError)
+        ? `<span class="badge stale">Not tracked</span>`
+        : `<span class="badge err">Error</span>`;
+    }
+    return isStale ? `<span class="badge stale">Stale</span>` : `<span class="badge live">Live</span>`;
+  }
+
   function renderCard(id, data) {
-    const isStale = data.type !== "fee_only" && data.type !== "link_only" && hoursSince(data.updatedAt) > STALE_AFTER_HOURS;
+    const isStale = data.type !== "link_only" && hoursSince(data.updatedAt) > STALE_AFTER_HOURS;
     const showError = data.type !== "link_only" && data.lastError && (data.consecutiveFailures || 0) >= ERROR_DISPLAY_THRESHOLD;
-    const badge = data.type === "link_only"
-      ? ""
-      : showError
-        ? (/HTTP (401|403|429)/.test(data.lastError)
-          ? `<span class="badge stale">Not tracked</span>`
-          : `<span class="badge err">Error</span>`)
-        : isStale
-          ? `<span class="badge stale">Stale</span>`
-          : `<span class="badge live">Live</span>`;
+    const badge = data.type === "link_only" ? "" : trackingBadge(data, showError, isStale);
 
     let body;
     if (data.type === "fee_only") {
@@ -1054,11 +1070,8 @@
       : data.type === "link_only"
         ? `${data.label || id}'s rates aren't tracked automatically — click anywhere on this card to visit their website for current rates.`
         : `${data.label || id}'s live USD ⇄ USDT rates, ${id === "alltrust" ? "read from its public Telegram channel" : "checked automatically several times a day"}. Buy = USD needed for 1 USDT, Sell = USDT needed for 1 USD — lower is better for the client on both.`;
-    const pops = showError
-      ? `<div class="pop-stack">
-          <div class="pop-box">${cardTooltip.replace("live USD", "USD").replace(/, (checked|read) [^.]*\./, ".")}</div>
-          <div class="pop-box why"><strong>Why it isn't tracked right now</strong>${whyNotTracked(id, data.label || id, data)}</div>
-        </div>`
+    const pops = showError || isStale
+      ? renderPops(id, data, cardTooltip.replace("live USD", "USD").replace(/, (checked|read) [^.]*\./, "."))
       : "";
     const linkOnlyClick = data.type === "link_only" && data.website
       ? ` onclick="if (!event.target.closest('a')) window.open('${data.website}', '_blank', 'noopener')"`
